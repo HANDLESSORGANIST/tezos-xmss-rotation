@@ -1,7 +1,7 @@
 #!/bin/bash
 # xmss_rotate.sh - automatic tz6 (XMSS) consensus-key rotation for a Tezos Quantumnet baker.
 #
-# XMSS keys are STATEFUL one-time-signature keys that die after ~131k signatures (~3.5 days on
+# XMSS keys are STATEFUL one-time-signature keys that die after ~131k signatures (~4 days on
 # Quantumnet), and a new consensus key only activates (consensus_rights_delay + 1) cycles after it
 # is set. So this keeps a SPARE key permanently loaded in the baker and hands over before exhaustion:
 #
