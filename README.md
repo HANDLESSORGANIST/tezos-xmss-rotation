@@ -25,8 +25,8 @@ This repo is one baker's operational take on top of them.
    hash-based one-time-signature scheme. A key made with `--xmss-slot-end 131071`
    has 131,072 signatures. A baker spends about 2 per level at round 0 (we measure ~2.2),
    **plus one more for every extra round**. At 6 s blocks that is a key life of roughly
-   4-4.5 days; Nomadic quotes ~3 per level and ~3 days. During a network stall this
-   weekend, with blocks reaching rounds 30-50, our key burned ~14 signatures per level.
+   4-4.5 days; Nomadic quotes ~3 per level and ~3 days. During a network stall in
+   October 2026, with blocks reaching rounds 30-50, our key burned ~14 signatures per level.
    When a key runs out, the baker logs an error and stops signing, **but the systemd unit
    stays "active"**. Watch the slot counter and the chain, not the service.
 2. **A new consensus key takes effect only after `consensus_rights_delay + 1` cycles.**
