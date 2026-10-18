@@ -18,8 +18,13 @@
 #   - the live wallet is only written while the baker is STOPPED
 #   - key aliases only count up (consensus-N) and old keys are never deleted or re-registered
 #   - wallet copies taken for a failed-merge rollback are deleted before the baker restarts
-#   - key operations are never retried automatically; any failure alerts and stops
-#   - touch $PQ/rotate.disabled to pause
+#   - key operations are never retried automatically; any failure alerts and PAUSES the
+#     script (it creates $PQ/rotate.disabled; rm it to resume after looking)
+#   - touch $PQ/rotate.disabled to pause by hand
+#
+# Burn rate: ~2 slots per level at round 0, plus one more per extra round. During a network
+# stall (rounds 30+) we measured ~14 slots/level. The script measures the real rate between
+# runs and uses max(measured, BURN) for its estimates.
 #
 # Usage: xmss_rotate.sh [run|dry-run|status]   (root; the timer runs "run" every 10 min)
 # Config: /etc/default/xmss-rotate (see xmss-rotate.example). DELEGATE is required.
@@ -44,7 +49,7 @@ WEBHOOK_URL=${WEBHOOK_URL:-}         # optional Discord webhook for alerts
 HOSTLABEL=${HOSTLABEL:-$(hostname) quantumnet}
 SLOT_END=${SLOT_END:-131071}         # range for newly generated keys
 ROTATE_MIN=${ROTATE_MIN:-1440}       # register the spare when the active key has less than this left (24h)
-BURN=${BURN:-2.5}                    # slots/level for the ETA estimate (we measured ~2.0; conservative)
+BURN=${BURN:-2.5}                    # slots/level floor for the ETA estimate (we measure ~2.2 at round 0)
 
 [ -n "$DELEGATE" ] || { echo "[rotate] set DELEGATE in $CONFIG"; exit 1; }
 ENDS=$PQ/xmss_ends
@@ -68,8 +73,10 @@ post() { # title color description
     '{embeds:[{title:$t,color:$c,description:$d,footer:{text:$f}}]}' |
     curl -s -o /dev/null -H "Content-Type: application/json" -d @- "$WEBHOOK_URL"
 }
-fail() { post "XMSS key rotation FAILED" 15158332 "$1
-Rotation is stopped until this is looked at (touch $DISABLE to silence, rm it to resume)."; exit 1; }
+fail() { # alert, PAUSE (so the timer does not retry a broken step every 10 min), exit
+  [ "$MODE" = run ] && touch "$DISABLE"
+  post "XMSS key rotation FAILED - PAUSED" 15158332 "$1
+Rotation is paused until someone looks: fix the cause, then rm $DISABLE to resume."; exit 1; }
 
 cl() { # base_dir args... -> octez-client as $RUN_AS, network banner stripped, exit status kept
   local dir=$1; shift
@@ -96,18 +103,25 @@ if [ "$MODE" != status ]; then
   exec 9>"$LOCK"; flock -n 9 || { log "another run holds the lock"; exit 0; }
 fi
 [ -f "$DISABLE" ] && [ "$MODE" = run ] && { log "disabled ($DISABLE)"; exit 0; }
+[ -d "$STATE_DIR/pre-merge" ] && fail "found $STATE_DIR/pre-merge: a previous PREPARE stopped the baker and did not finish (crash or power loss mid-merge). Compare the wallet files in $CLIENT ($WALLET_FILES) with that copy by hand. NEVER copy it back if the baker has run since (its slot counters are stale). When the wallet is right: rm -rf $STATE_DIR/pre-merge and start the baker."
 [ "$(curl -sf $RPC/chains/main/is_bootstrapped | jq -r .sync_state)" = synced ] || { log "node not synced - skip"; exit 0; }
 systemctl is-active -q "$BAKER_UNIT" || { log "$BAKER_UNIT not active - skip (watcher alerts on this)"; exit 0; }
 
-# seed the registered list once: every consensus key already in the wallet counts as used
+# seed the registered list once: every consensus key in the wallet that has ever signed
+# (slot > 0) counts as used; an unused key (slot 0) is kept as a candidate spare
 if [ ! -f "$REGISTERED" ]; then
-  jq -r '.[].name' "$CLIENT/public_key_hashs" | grep -v "^$MANAGER\$" > "$REGISTERED"
+  : > "$REGISTERED"
+  for k in $(jq -r '.[].name' "$CLIENT/public_key_hashs" | grep -v "^$MANAGER\$"); do
+    sl=$(slot_of "$k"); [ -n "$sl" ] && [ "$sl" != 0 ] && echo "$k" >> "$REGISTERED"
+  done
   log "seeded $REGISTERED: $(tr '\n' ' ' < "$REGISTERED")"
 fi
 
 # --- read chain + wallet ---
 CK=$(curl -sf $RPC/chains/main/blocks/head/context/delegates/$DELEGATE/consensus_key) || { log "consensus_key RPC failed"; exit 0; }
-CONST=$(curl -sf $RPC/chains/main/blocks/head/context/constants)
+CONST=$(curl -sf $RPC/chains/main/blocks/head/context/constants); [ -n "$CONST" ] || { log "constants RPC failed"; exit 0; }
+HEAD=$(curl -sf $RPC/chains/main/blocks/head/header); [ -n "$HEAD" ] || { log "head RPC failed"; exit 0; }
+HEAD_LEVEL=$(jq -r .level <<<"$HEAD")
 ACTIVE_PKH=$(jq -r '.active.pkh' <<<"$CK")
 ACTIVE=$(alias_of "$ACTIVE_PKH")
 [ -n "$ACTIVE" ] || fail "active consensus key $ACTIVE_PKH is not in the wallet."
@@ -121,8 +135,21 @@ SLOT=$(slot_of "$ACTIVE"); END=$(end_of "$ACTIVE")
 REMAIN=$(( END - SLOT + 1 )); [ "$REMAIN" -lt 0 ] && REMAIN=0
 DELAY=$(jq -r '.minimal_block_delay|tonumber' <<<"$CONST")
 LEAD_MIN=$(jq -r '((.consensus_rights_delay + 1) * .blocks_per_cycle * (.minimal_block_delay|tonumber)) / 60 | floor' <<<"$CONST")
-ETA_MIN=$(awk -v r=$REMAIN -v b=$BURN -v d=$DELAY 'BEGIN{printf "%d", r/b*d/60}')
+LEAD_LEVELS=$(jq -r '(.consensus_rights_delay + 1) * .blocks_per_cycle' <<<"$CONST")
+# real burn since the last run (slots per level), never below BURN; high rounds cost extra slots
+BURN_EFF=$BURN
+if [ -f "$STATE_DIR/last" ]; then
+  read -r L_ALIAS L_SLOT L_LEVEL < "$STATE_DIR/last"
+  if [ "$L_ALIAS" = "$ACTIVE" ] && [ "$HEAD_LEVEL" -gt "$L_LEVEL" ] && [ "$SLOT" -ge "$L_SLOT" ]; then
+    BURN_EFF=$(awk -v a=$BURN -v s=$(( SLOT - L_SLOT )) -v l=$(( HEAD_LEVEL - L_LEVEL )) 'BEGIN{m=s/l; printf "%.1f", (m>a)?m:a}')
+  fi
+fi
+[ "$MODE" = run ] && echo "$ACTIVE $SLOT $HEAD_LEVEL" > "$STATE_DIR/last"
+ETA_MIN=$(awk -v r=$REMAIN -v b=$BURN_EFF -v d=$DELAY 'BEGIN{printf "%d", r/b*d/60}')
 THRESH=$ROTATE_MIN; [ "$THRESH" -lt $(( LEAD_MIN * 4 )) ] && THRESH=$(( LEAD_MIN * 4 ))
+# slot floor: always keep 4x the activation lead in SLOTS at the measured burn (wall-clock
+# estimates lie when blocks are slow, but every level still costs signatures)
+MIN_SLOTS=$(awk -v l=$LEAD_LEVELS -v b=$BURN_EFF 'BEGIN{printf "%d", l*4*b}')
 
 # spare = a loaded key that is not active/manager, never registered, and unused (slot 0)
 SPARE=""; STALE=""
@@ -133,7 +160,7 @@ for k in $BK; do
 done
 STALE=${STALE# }
 
-SUMMARY="Before this run - active **$ACTIVE**: slot $SLOT of $END, $REMAIN left (~${ETA_MIN} min at ${BURN}/level; rotate below ${THRESH} min, activation lead ${LEAD_MIN} min).
+SUMMARY="Before this run - active **$ACTIVE**: slot $SLOT of $END, $REMAIN left (~${ETA_MIN} min at ${BURN_EFF}/level; rotate below ${THRESH} min or ${MIN_SLOTS} slots; activation lead ${LEAD_MIN} min = ${LEAD_LEVELS} levels).
 Spare: ${SPARE:-none}. Pending: ${PENDING:-none}. Retired still loaded: ${STALE:-none}. baker_keys: $BK"
 
 # --- decide ---
@@ -146,7 +173,7 @@ $SUMMARY"
   done
 elif [ -z "$SPARE" ] || [ -n "$STALE" ] || ! in_list "$ACTIVE" "$BK"; then
   ACTION=PREPARE
-elif [ "$ETA_MIN" -lt "$THRESH" ]; then
+elif [ "$ETA_MIN" -lt "$THRESH" ] || [ "$REMAIN" -lt "$MIN_SLOTS" ]; then
   ACTION=REGISTER
 else
   ACTION=IDLE
@@ -157,12 +184,19 @@ log "action=$ACTION | $(tr '\n' ' ' <<<"$SUMMARY")"
 
 # --- act ---
 wait_injecting() { # since_epoch -> 0 when the baker injects again within 180s
-  local i
+  local i age
   for i in $(seq 1 36); do
     sleep 5
     systemctl is-active -q "$BAKER_UNIT" || continue
     [ "$(journalctl -u "$BAKER_UNIT" --since "@$1" -o cat --no-pager | grep -c injected)" -gt 2 ] && return 0
   done
+  # slow chain (blocks minutes apart): accept "unit up, no errors" so a stall is not reported as a broken baker
+  age=$(( $(date +%s) - $(date -u -d "$(jq -r .timestamp <<<"$HEAD")" +%s) ))
+  if [ "$age" -gt 120 ] && systemctl is-active -q "$BAKER_UNIT" &&
+     [ "$(journalctl -u "$BAKER_UNIT" --since "@$1" -o cat --no-pager | grep -ciE 'error|exhausted')" = 0 ]; then
+    log "chain head is ${age}s old; baker active with no errors - accepting without an injection"
+    return 0
+  fi
   return 1
 }
 

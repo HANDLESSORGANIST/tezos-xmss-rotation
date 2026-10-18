@@ -1,14 +1,18 @@
 #!/bin/bash
 # install.sh - install xmss_rotate.sh + a 10-minute systemd timer. Run as root.
-# Before running: create /etc/default/xmss-rotate (see xmss-rotate.example) and $KEYS_FILE.
-# Needs: jq, curl, flock, systemd.
+# Before running: create /etc/default/xmss-rotate (see xmss-rotate.example) and the keys file.
+# Needs: bash, jq, curl, flock (util-linux), GNU grep, sudo, systemd (systemctl + journalctl).
 set -e
-. /etc/default/xmss-rotate
-BAKER_UNIT=${BAKER_UNIT:-pqnet-baker}
-KEYS_FILE=${KEYS_FILE:-/opt/pqnet/baker_keys}
-[ -f "$KEYS_FILE" ] || { echo "create $KEYS_FILE first, e.g.: BAKER_KEYS=\"mykey consensus-1\""; exit 1; }
+CONFIG=/etc/default/xmss-rotate
+[ -f "$CONFIG" ] || { echo "missing $CONFIG - copy xmss-rotate.example there and set DELEGATE first"; exit 1; }
+. "$CONFIG"
+[ -n "${DELEGATE:-}" ] || { echo "DELEGATE is not set in $CONFIG"; exit 1; }
+PQ=${PQ:-/opt/pqnet}
+KEYS_FILE=${KEYS_FILE:-$PQ/baker_keys}
+[ -f "$KEYS_FILE" ] || { echo "create $KEYS_FILE first (see README step 2), e.g.: BAKER_KEYS=\"mykey consensus-1\""; exit 1; }
+for t in jq curl flock systemctl journalctl sudo; do command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }; done
 
-# script lives root-owned, outside the directory the baker user can write
+# the script lives root-owned, outside the directory the baker user can write
 install -o root -g root -m 700 "$(dirname "$0")/xmss_rotate.sh" /usr/local/sbin/xmss_rotate.sh
 
 cat > /etc/systemd/system/xmss-rotate.service <<'U'
@@ -29,7 +33,12 @@ OnUnitActiveSec=10min
 WantedBy=timers.target
 U
 systemctl daemon-reload
-/usr/local/sbin/xmss_rotate.sh dry-run
+
+echo "== status (read-only; it writes nothing but the state dir /var/lib/xmss-rotate)"
+/usr/local/sbin/xmss_rotate.sh status || true
 echo
-echo "Looks right? The baker must read its keys from $KEYS_FILE (see README, step 2). Then:"
+echo "If the status above shows your active key, its slot count and 'action=IDLE' (or PREPARE"
+echo "on a first install with no spare loaded), and the baker unit reads its keys from"
+echo "$KEYS_FILE (README step 2), enable the timer:"
 echo "  systemctl enable --now xmss-rotate.timer"
+echo "The first run will generate a spare key and restart the baker once."
