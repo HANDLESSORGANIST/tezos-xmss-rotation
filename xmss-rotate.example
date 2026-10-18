@@ -1,0 +1,10 @@
+# Copy to /etc/default/xmss-rotate and edit. Only DELEGATE is required.
+DELEGATE=tz5yourManagerAddressHere
+MANAGER=mykey                      # wallet alias of the tz5 manager key
+PQ=/opt/pqnet                      # binaries in $PQ/bin, wallet in $PQ/client
+RPC=http://127.0.0.1:18732         # your node's RPC
+RUN_AS=pqnet                       # user the baker runs as
+BAKER_UNIT=pqnet-baker             # systemd unit of the baker
+KEYS_FILE=/opt/pqnet/baker_keys    # BAKER_KEYS="mykey consensus-1" (read by the baker unit)
+# WEBHOOK_URL=https://discord.com/api/webhooks/...   # optional alerts
+# ROTATE_MIN=1440                  # minutes of signing left when the spare is registered (24h)

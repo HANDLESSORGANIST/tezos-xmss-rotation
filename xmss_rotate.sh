@@ -1,0 +1,245 @@
+#!/bin/bash
+# xmss_rotate.sh - automatic tz6 (XMSS) consensus-key rotation for a Tezos Quantumnet baker.
+#
+# XMSS keys are STATEFUL one-time-signature keys that die after ~131k signatures (~3.5 days on
+# Quantumnet), and a new consensus key only activates (consensus_rights_delay + 1) cycles after it
+# is set. So this keeps a SPARE key permanently loaded in the baker and hands over before exhaustion:
+#
+#   PREPARE  : no spare loaded (or a retired key still loaded) -> gen the next key in a staging
+#              wallet while the baker keeps running, then stop the baker, merge it into the live
+#              wallet, set the key list to "<manager> <active> <spare>", start the baker.
+#              This is the ONLY restart, once per rotation.
+#   REGISTER : active key has < ROTATE_MIN minutes of slots left -> set consensus key to the spare
+#              (no restart: the baker already holds it; registering burns no XMSS slot).
+#   WAIT     : a replacement is pending -> nothing to do; after it activates the old key is
+#              "retired" and the next run PREPAREs (drops the old key, loads a fresh spare).
+#
+# Safety rules (XMSS: a rewound slot counter = signing the same slot twice):
+#   - the live wallet is only written while the baker is STOPPED
+#   - key aliases only count up (consensus-N) and old keys are never deleted or re-registered
+#   - wallet copies taken for a failed-merge rollback are deleted before the baker restarts
+#   - key operations are never retried automatically; any failure alerts and stops
+#   - touch $PQ/rotate.disabled to pause
+#
+# Usage: xmss_rotate.sh [run|dry-run|status]   (root; the timer runs "run" every 10 min)
+# Config: /etc/default/xmss-rotate (see xmss-rotate.example). DELEGATE is required.
+# Written for the octez-pq build used on Quantumnet (wallet files are JSON, slot counters in
+# <base-dir>/xmss_slots). Check that layout on your build before trusting the merge step.
+# ASCII-only on purpose.
+set -u
+
+CONFIG=${XMSS_ROTATE_CONFIG:-/etc/default/xmss-rotate}
+[ -f "$CONFIG" ] && . "$CONFIG"
+
+DELEGATE=${DELEGATE:-}               # your tz5 manager / delegate address (required)
+MANAGER=${MANAGER:-mykey}            # wallet alias of that manager key
+PQ=${PQ:-/opt/pqnet}                 # install dir (binaries in $PQ/bin, wallet in $PQ/client)
+CLIENT=${CLIENT:-$PQ/client}
+BIN=${BIN:-$PQ/bin}
+RPC=${RPC:-http://127.0.0.1:18732}
+RUN_AS=${RUN_AS:-pqnet}              # user the baker runs as (owns the wallet)
+BAKER_UNIT=${BAKER_UNIT:-pqnet-baker}
+KEYS_FILE=${KEYS_FILE:-$PQ/baker_keys}   # EnvironmentFile of the baker unit: BAKER_KEYS="..."
+WEBHOOK_URL=${WEBHOOK_URL:-}         # optional Discord webhook for alerts
+HOSTLABEL=${HOSTLABEL:-$(hostname) quantumnet}
+SLOT_END=${SLOT_END:-131071}         # range for newly generated keys
+ROTATE_MIN=${ROTATE_MIN:-1440}       # register the spare when the active key has less than this left (24h)
+BURN=${BURN:-2.5}                    # slots/level for the ETA estimate (we measured ~2.0; conservative)
+
+[ -n "$DELEGATE" ] || { echo "[rotate] set DELEGATE in $CONFIG"; exit 1; }
+ENDS=$PQ/xmss_ends
+STAGE=$PQ/rotate-stage
+DISABLE=$PQ/rotate.disabled
+STATE_DIR=/var/lib/xmss-rotate
+REGISTERED=$STATE_DIR/registered   # every alias ever set as consensus key - never offered as a spare again
+MAINT=/run/xmss-rotate.maint       # a watcher can stay quiet while this is fresh
+LOCK=/run/xmss-rotate.lock
+WALLET_FILES="secret_keys public_keys public_key_hashs xmss_slots"
+
+MODE=${1:-run}
+mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
+
+log() { echo "[rotate] $*"; }
+post() { # title color description
+  log "$1 - $3"
+  [ "$MODE" = run ] || return 0
+  [ -z "$WEBHOOK_URL" ] && return 0
+  jq -n --arg t "$1" --argjson c "$2" --arg d "$3" --arg f "$HOSTLABEL" \
+    '{embeds:[{title:$t,color:$c,description:$d,footer:{text:$f}}]}' |
+    curl -s -o /dev/null -H "Content-Type: application/json" -d @- "$WEBHOOK_URL"
+}
+fail() { post "XMSS key rotation FAILED" 15158332 "$1
+Rotation is stopped until this is looked at (touch $DISABLE to silence, rm it to resume)."; exit 1; }
+
+cl() { # base_dir args... -> octez-client as $RUN_AS, network banner stripped, exit status kept
+  local dir=$1; shift
+  local out rc
+  out=$(sudo -u "$RUN_AS" "$BIN/octez-client" --base-dir "$dir" --endpoint "$RPC" "$@" 2>&1); rc=$?
+  printf '%s\n' "$out" | grep -v -e 'NOT the Tezos Mainnet' -e 'fundraiser keys' -e '^ *Warning: *$' -e '^ *$'
+  return $rc
+}
+
+# --- wallet lookups (read-only) ---
+pkh_of()   { jq -r --arg a "$1" '.[] | select(.name==$a) | .value' "${2:-$CLIENT}/public_key_hashs"; }
+alias_of() { jq -r --arg p "$1" '.[] | select(.value==$p) | .name' "$CLIENT/public_key_hashs"; }
+slot_of()  { # alias [dir]
+  local dir=${2:-$CLIENT} uri
+  uri=$(jq -r --arg a "$1" '.[] | select(.name==$a) | .value' "$dir/secret_keys")
+  [ -n "$uri" ] && jq -r --arg u "$uri" '.[] | select(.uri==$u) | .slot' "$dir/xmss_slots"
+}
+end_of()   { local e; e=$(awk -v a="$1" '$1==a {print $2}' "$ENDS" 2>/dev/null); echo "${e:-131071}"; }
+baker_keys() { grep -oP '^BAKER_KEYS="\K[^"]*' "$KEYS_FILE"; }
+in_list()  { case " $2 " in *" $1 "*) return 0;; esac; return 1; }
+
+# --- preconditions ---
+if [ "$MODE" != status ]; then
+  exec 9>"$LOCK"; flock -n 9 || { log "another run holds the lock"; exit 0; }
+fi
+[ -f "$DISABLE" ] && [ "$MODE" = run ] && { log "disabled ($DISABLE)"; exit 0; }
+[ "$(curl -sf $RPC/chains/main/is_bootstrapped | jq -r .sync_state)" = synced ] || { log "node not synced - skip"; exit 0; }
+systemctl is-active -q "$BAKER_UNIT" || { log "$BAKER_UNIT not active - skip (watcher alerts on this)"; exit 0; }
+
+# seed the registered list once: every consensus key already in the wallet counts as used
+if [ ! -f "$REGISTERED" ]; then
+  jq -r '.[].name' "$CLIENT/public_key_hashs" | grep -v "^$MANAGER\$" > "$REGISTERED"
+  log "seeded $REGISTERED: $(tr '\n' ' ' < "$REGISTERED")"
+fi
+
+# --- read chain + wallet ---
+CK=$(curl -sf $RPC/chains/main/blocks/head/context/delegates/$DELEGATE/consensus_key) || { log "consensus_key RPC failed"; exit 0; }
+CONST=$(curl -sf $RPC/chains/main/blocks/head/context/constants)
+ACTIVE_PKH=$(jq -r '.active.pkh' <<<"$CK")
+ACTIVE=$(alias_of "$ACTIVE_PKH")
+[ -n "$ACTIVE" ] || fail "active consensus key $ACTIVE_PKH is not in the wallet."
+PENDING=""; for p in $(jq -r '.pendings[]?.pkh' <<<"$CK"); do PENDING="$PENDING $(alias_of "$p"):$p"; done
+PENDING=${PENDING# }
+BK=$(baker_keys)
+REG=$(tr '\n' ' ' < "$REGISTERED")
+
+SLOT=$(slot_of "$ACTIVE"); END=$(end_of "$ACTIVE")
+[ -n "$SLOT" ] || fail "no XMSS slot counter found for active key $ACTIVE."
+REMAIN=$(( END - SLOT + 1 )); [ "$REMAIN" -lt 0 ] && REMAIN=0
+DELAY=$(jq -r '.minimal_block_delay|tonumber' <<<"$CONST")
+LEAD_MIN=$(jq -r '((.consensus_rights_delay + 1) * .blocks_per_cycle * (.minimal_block_delay|tonumber)) / 60 | floor' <<<"$CONST")
+ETA_MIN=$(awk -v r=$REMAIN -v b=$BURN -v d=$DELAY 'BEGIN{printf "%d", r/b*d/60}')
+THRESH=$ROTATE_MIN; [ "$THRESH" -lt $(( LEAD_MIN * 4 )) ] && THRESH=$(( LEAD_MIN * 4 ))
+
+# spare = a loaded key that is not active/manager, never registered, and unused (slot 0)
+SPARE=""; STALE=""
+for k in $BK; do
+  [ "$k" = "$MANAGER" ] || [ "$k" = "$ACTIVE" ] && continue
+  in_list "$k" "$(tr ':' ' ' <<<"$PENDING")" && continue
+  if [ -z "$SPARE" ] && ! in_list "$k" "$REG" && [ "$(slot_of "$k")" = 0 ]; then SPARE=$k; else STALE="$STALE $k"; fi
+done
+STALE=${STALE# }
+
+SUMMARY="Before this run - active **$ACTIVE**: slot $SLOT of $END, $REMAIN left (~${ETA_MIN} min at ${BURN}/level; rotate below ${THRESH} min, activation lead ${LEAD_MIN} min).
+Spare: ${SPARE:-none}. Pending: ${PENDING:-none}. Retired still loaded: ${STALE:-none}. baker_keys: $BK"
+
+# --- decide ---
+if [ -n "$PENDING" ]; then
+  ACTION=WAIT
+  for pa in $PENDING; do
+    a=${pa%%:*}
+    in_list "$a" "$BK" || fail "pending consensus key ${pa} is NOT loaded in the baker - it will stop signing when that key activates. Add it to $KEYS_FILE and restart $BAKER_UNIT.
+$SUMMARY"
+  done
+elif [ -z "$SPARE" ] || [ -n "$STALE" ] || ! in_list "$ACTIVE" "$BK"; then
+  ACTION=PREPARE
+elif [ "$ETA_MIN" -lt "$THRESH" ]; then
+  ACTION=REGISTER
+else
+  ACTION=IDLE
+fi
+
+if [ "$MODE" != run ]; then echo "action=$ACTION"; echo "$SUMMARY"; exit 0; fi
+log "action=$ACTION | $(tr '\n' ' ' <<<"$SUMMARY")"
+
+# --- act ---
+wait_injecting() { # since_epoch -> 0 when the baker injects again within 180s
+  local i
+  for i in $(seq 1 36); do
+    sleep 5
+    systemctl is-active -q "$BAKER_UNIT" || continue
+    [ "$(journalctl -u "$BAKER_UNIT" --since "@$1" -o cat --no-pager | grep -c injected)" -gt 2 ] && return 0
+  done
+  return 1
+}
+
+case $ACTION in
+IDLE|WAIT) exit 0 ;;
+
+REGISTER)
+  SPARE_PKH=$(pkh_of "$SPARE")
+  echo "$SPARE" >> "$REGISTERED"   # record first: never offer this alias as a spare again
+  OUT=$(cl "$CLIENT" set consensus key for "$MANAGER" to "$SPARE") || fail "set consensus key for $MANAGER to $SPARE returned an error:
+\`\`\`$(tail -c 1200 <<<"$OUT")\`\`\`
+$SUMMARY"
+  sleep 12
+  CYC=$(curl -sf $RPC/chains/main/blocks/head/context/delegates/$DELEGATE/consensus_key |
+        jq -r --arg p "$SPARE_PKH" '.pendings[]? | select(.pkh==$p) | .cycle')
+  [ -n "$CYC" ] || fail "set consensus key for $SPARE ran, but it is not showing as pending on-chain.
+$(tail -c 800 <<<"$OUT")"
+  post "XMSS key rotation: $SPARE registered" 3447003 "Replacement consensus key **$SPARE** ($SPARE_PKH) is pending, activates at cycle $CYC. The baker already holds it - no restart needed.
+$SUMMARY"
+  ;;
+
+PREPARE)
+  NEW=""
+  if [ -z "$SPARE" ]; then
+    N=$(jq -r '.[].name' "$CLIENT/public_key_hashs" | grep -oP '^consensus-\K[0-9]+' | sort -n | tail -1)
+    NEW=consensus-$(( ${N:-0} + 1 ))
+    [ -n "$(pkh_of "$NEW")" ] && fail "alias $NEW already exists in the wallet."
+    # 1) generate in a staging wallet while the baker keeps running (~30s)
+    rm -rf "$STAGE"; install -d -o "$RUN_AS" -g "$RUN_AS" -m 700 "$STAGE"
+    OUT=$(cl "$STAGE" gen keys "$NEW" --sig xmss --xmss-slot-start 0 --xmss-slot-end "$SLOT_END") ||
+      { rm -rf "$STAGE"; fail "gen keys $NEW failed: $(tail -c 800 <<<"$OUT")"; }
+    NEW_PKH=$(pkh_of "$NEW" "$STAGE")
+    case $NEW_PKH in tz6*) ;; *) rm -rf "$STAGE"; fail "generated $NEW but got pkh '$NEW_PKH' (expected tz6).";; esac
+    [ "$(slot_of "$NEW" "$STAGE")" = 0 ] || { rm -rf "$STAGE"; fail "staged $NEW does not start at slot 0."; }
+    SPARE=$NEW
+  fi
+  NEWKEYS="$MANAGER $ACTIVE $SPARE"
+
+  # 2) stop the baker - the live wallet is only touched while it is down
+  touch "$MAINT"
+  T0=$(date +%s)
+  systemctl stop "$BAKER_UNIT"
+  systemctl is-active -q "$BAKER_UNIT" && fail "$BAKER_UNIT did not stop."
+
+  if [ -n "$NEW" ]; then
+    # 3) merge the staged key into the live wallet; keep a rollback copy only until the baker restarts
+    BAK=$STATE_DIR/pre-merge; rm -rf "$BAK"; install -d -m 700 "$BAK"
+    for f in $WALLET_FILES; do cp -p "$CLIENT/$f" "$BAK/$f"; done
+    ok=1
+    for f in $WALLET_FILES; do
+      jq -s '.[0] + .[1]' "$CLIENT/$f" "$STAGE/$f" > "$CLIENT/$f.new" || { ok=0; break; }
+      chown "$RUN_AS:$RUN_AS" "$CLIENT/$f.new"; chmod 600 "$CLIENT/$f.new"
+    done
+    [ $ok = 1 ] && for f in $WALLET_FILES; do mv -f "$CLIENT/$f.new" "$CLIENT/$f"; done
+    # verify: new key present at slot 0, every existing slot counter unchanged
+    [ "$(pkh_of "$NEW")" = "$NEW_PKH" ] || ok=0
+    [ "$(slot_of "$NEW")" = 0 ] || ok=0
+    [ "$(jq -c '[.[] | {uri,slot}]' "$BAK/xmss_slots")" = "$(jq -c --argjson n "$(jq length "$BAK/xmss_slots")" '[.[:$n][] | {uri,slot}]' "$CLIENT/xmss_slots")" ] || ok=0
+    if [ $ok != 1 ]; then
+      for f in $WALLET_FILES; do cp -p "$BAK/$f" "$CLIENT/$f"; rm -f "$CLIENT/$f.new"; done   # baker was down: counters cannot have moved
+      rm -rf "$BAK"; systemctl start "$BAKER_UNIT"
+      fail "merging $NEW into the live wallet failed verification - rolled the wallet back and restarted the baker on the old key set. Staged key left in $STAGE."
+    fi
+    rm -rf "$BAK" "$STAGE"
+    grep -q "^$NEW " "$ENDS" 2>/dev/null || echo "$NEW $SLOT_END" >> "$ENDS"
+  fi
+
+  # 4) new key set, start, confirm it signs again
+  echo "BAKER_KEYS=\"$NEWKEYS\"" > "$KEYS_FILE"; chown "$RUN_AS:$RUN_AS" "$KEYS_FILE"
+  systemctl start "$BAKER_UNIT"
+  if wait_injecting "$T0"; then
+    DOWN=$(( $(date +%s) - T0 ))
+    post "XMSS key rotation: spare ready" 3066993 "${NEW:+Generated **$NEW** ($NEW_PKH). }Baker restarted with \`$NEWKEYS\` and is injecting again (~${DOWN}s down)${STALE:+; dropped retired key(s) $STALE}.
+$SUMMARY"
+  else
+    fail "restarted $BAKER_UNIT with \`$NEWKEYS\` but it has not injected anything for 3 minutes."
+  fi
+  rm -f "$MAINT"
+  ;;
+esac
