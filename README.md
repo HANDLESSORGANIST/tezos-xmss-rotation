@@ -72,4 +72,7 @@ This copy of the script is the one on our baker with paths moved into the config
 live copy has done six rotations; this exact file has not yet done one. Read it before you
 trust it.
 
+**Questions or something broke?** Open an issue. If you run this on your own baker, an
+issue saying so, and how it went, would be useful to the next person.
+
 MIT. These are keys that, handled wrong, can sign the same slot twice.
