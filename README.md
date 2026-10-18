@@ -88,6 +88,22 @@ Safety rules it enforces:
 missed attestations (~10 levels) in the cycle the new key activates, about 0.02% over a
 3-day key life. Overall we missed 0.38% of attestations across ~3,000 cycles.
 
+### Compared with Nomadic's own bakers
+
+From public TzKT data (October 2026). Same tools, different policy:
+
+| | Nomadic's bakers | This script |
+|---|---|---|
+| When to rotate | fixed schedule, every ~75 cycles (~12.5 h) | by usage: when < 24 h of signatures are left (~460 cycles, ~3.2 days) |
+| Order | restart to load the new key, then register it | spare already loaded; register (no restart); after activation, restart to drop the old key and load the next spare |
+| Where the ~1 min of missed attestations lands | the registration cycle | the activation cycle |
+| Rotations per key-lifetime | ~6 | 1 |
+
+Both approaches pay the same price per rotation: one baker restart, about a minute.
+Rotating by usage just pays it ~6x less often, and every extra PREPARE (stop the baker,
+write the wallet) is one more chance to get the slot counter wrong. A fixed schedule is
+simpler to reason about and never runs a key near empty. Pick one on purpose.
+
 ### Install
 
 Tested only on our setup: Ubuntu 24.04, the `octez-pq-871f30cb` build, Nomadic's
