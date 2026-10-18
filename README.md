@@ -97,7 +97,7 @@ From public TzKT data (October 2026). Same tools, different policy:
 | When to rotate | fixed schedule, every ~75 cycles (~12.5 h) | by usage: when < 24 h of signatures are left (~460 cycles, ~3.2 days) |
 | Order | restart to load the new key, then register it | spare already loaded; register (no restart); after activation, restart to drop the old key and load the next spare |
 | Where the ~1 min of missed attestations lands | the registration cycle | the activation cycle |
-| Rotations per key-lifetime | ~6 | 1 |
+| Rotations per ~3.2 days | ~6 | 1 |
 
 Both approaches pay the same price per rotation: one baker restart, about a minute.
 Rotating by usage just pays it ~6x less often, and every extra PREPARE (stop the baker,
