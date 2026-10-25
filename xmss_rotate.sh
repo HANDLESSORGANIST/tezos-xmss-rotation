@@ -138,13 +138,32 @@ LEAD_MIN=$(jq -r '((.consensus_rights_delay + 1) * .blocks_per_cycle * (.minimal
 LEAD_LEVELS=$(jq -r '(.consensus_rights_delay + 1) * .blocks_per_cycle' <<<"$CONST")
 # real burn since the last run (slots per level), never below BURN; high rounds cost extra slots
 BURN_EFF=$BURN
+L_ALIAS=""
 if [ -f "$STATE_DIR/last" ]; then
   read -r L_ALIAS L_SLOT L_LEVEL < "$STATE_DIR/last"
   if [ "$L_ALIAS" = "$ACTIVE" ] && [ "$HEAD_LEVEL" -gt "$L_LEVEL" ] && [ "$SLOT" -ge "$L_SLOT" ]; then
     BURN_EFF=$(awk -v a=$BURN -v s=$(( SLOT - L_SLOT )) -v l=$(( HEAD_LEVEL - L_LEVEL )) 'BEGIN{m=s/l; printf "%.1f", (m>a)?m:a}')
   fi
 fi
-[ "$MODE" = run ] && echo "$ACTIVE $SLOT $HEAD_LEVEL" > "$STATE_DIR/last"
+# handover check: the active key changed since the last run -> confirm the new key is signing.
+# Until it has signed (slot > 0) the old alias stays in "last" so the next run checks again;
+# still unsigned on the following run = one warning (the baker is probably not using it).
+KEEP_LAST=0
+if [ "$MODE" = run ] && [ -n "$L_ALIAS" ] && [ "$L_ALIAS" != "$ACTIVE" ]; then
+  if [ "$SLOT" -gt 0 ]; then
+    rm -f "$STATE_DIR/unsigned"
+    post "XMSS key rotation complete: $ACTIVE is signing" 5763719 "**$ACTIVE** ($ACTIVE_PKH) took over from $L_ALIAS and is signing (slot $SLOT at level $HEAD_LEVEL). $L_ALIAS retired at slot $(slot_of "$L_ALIAS")."
+  else
+    KEEP_LAST=1
+    if [ ! -f "$STATE_DIR/unsigned" ]; then
+      echo pending > "$STATE_DIR/unsigned"
+    elif [ "$(cat "$STATE_DIR/unsigned")" != warned ]; then
+      echo warned > "$STATE_DIR/unsigned"
+      post "XMSS key rotation: $ACTIVE active but NOT signing" 15105570 "**$ACTIVE** ($ACTIVE_PKH) replaced $L_ALIAS on-chain but its slot counter is still 0 after 10+ minutes. Check that $ACTIVE is in $KEYS_FILE and that $BAKER_UNIT was restarted with it."
+    fi
+  fi
+fi
+[ "$MODE" = run ] && [ $KEEP_LAST = 0 ] && echo "$ACTIVE $SLOT $HEAD_LEVEL" > "$STATE_DIR/last"
 ETA_MIN=$(awk -v r=$REMAIN -v b=$BURN_EFF -v d=$DELAY 'BEGIN{printf "%d", r/b*d/60}')
 THRESH=$ROTATE_MIN; [ "$THRESH" -lt $(( LEAD_MIN * 4 )) ] && THRESH=$(( LEAD_MIN * 4 ))
 # slot floor: always keep 4x the activation lead in SLOTS at the measured burn (wall-clock
