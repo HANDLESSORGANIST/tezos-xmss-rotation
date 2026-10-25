@@ -68,11 +68,16 @@ If anything fails, it alerts (optional Discord webhook), creates `/opt/pqnet/rot
 and stops. Look, fix, delete that file. It never retries a key operation on its own, and it
 only ever writes the live wallet while the baker is stopped.
 
-This copy of the script is the one on our baker with paths moved into the config file. The
-live copy has done six rotations; this exact file has not yet done one. Read it before you
-trust it.
+Our baker runs an earlier version of this script that has done eight rotations on its own
+(the latest on 2026-10-24). This copy moves the paths into a config file and adds what we
+learned since: the slot floor, the measured burn rate, the slow-chain check and a guard
+against a half-finished merge. This exact file has not done a rotation yet. Read it before
+you trust it.
 
 **Questions or something broke?** Open an issue. If you run this on your own baker, an
 issue saying so, and how it went, would be useful to the next person.
 
-MIT. These are keys that, handled wrong, can sign the same slot twice.
+## License
+
+MIT, see [LICENSE](LICENSE). No warranty: these are keys that, handled wrong, can sign the
+same slot twice, so test on a throwaway setup first.

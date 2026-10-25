@@ -18,8 +18,8 @@ numbers as a snapshot.
 ## What a rotation costs
 
 - One baker restart per rotation. TzKT shows every activation cycle of ours losing
-  3,900-5,800 attestations, 10-13% of a 100-block cycle, about a minute. Over a 3.2-day
-  key life that is ~0.02%.
+  3,900-5,800 attestations, 10-13% of a 100-block cycle, about a minute. Over the ~3.2 days
+  between rotations that is ~0.02%.
 - Nomadic's bakers lose 4,700-8,000 per rotation, in the registration cycle instead (they
   restart to load the new key, then register). Same cost, different place.
 - Our overall miss rate since cycle 1460 is 0.38%; Nomadic's 0.15-0.26%. The difference is

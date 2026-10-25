@@ -9,7 +9,7 @@ CONFIG=/etc/default/xmss-rotate
 [ -n "${DELEGATE:-}" ] || { echo "DELEGATE is not set in $CONFIG"; exit 1; }
 PQ=${PQ:-/opt/pqnet}
 KEYS_FILE=${KEYS_FILE:-$PQ/baker_keys}
-[ -f "$KEYS_FILE" ] || { echo "create $KEYS_FILE first (see README step 2), e.g.: BAKER_KEYS=\"mykey consensus-1\""; exit 1; }
+[ -f "$KEYS_FILE" ] || { echo "create $KEYS_FILE first (see README step 1), e.g.: BAKER_KEYS=\"mykey consensus-1\""; exit 1; }
 for t in jq curl flock systemctl journalctl sudo; do command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }; done
 
 # the script lives root-owned, outside the directory the baker user can write
@@ -39,6 +39,6 @@ echo "== status (read-only; it writes nothing but the state dir /var/lib/xmss-ro
 echo
 echo "If the status above shows your active key, its slot count and 'action=IDLE' (or PREPARE"
 echo "on a first install with no spare loaded), and the baker unit reads its keys from"
-echo "$KEYS_FILE (README step 2), enable the timer:"
+echo "$KEYS_FILE (README step 1), enable the timer:"
 echo "  systemctl enable --now xmss-rotate.timer"
 echo "The first run will generate a spare key and restart the baker once."
