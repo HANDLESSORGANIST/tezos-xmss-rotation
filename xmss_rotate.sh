@@ -203,14 +203,18 @@ log "action=$ACTION | $(tr '\n' ' ' <<<"$SUMMARY")"
 
 # --- act ---
 wait_injecting() { # since_epoch -> 0 when the baker injects again within 180s
-  local i age
+  local i age now_head ts
   for i in $(seq 1 36); do
     sleep 5
     systemctl is-active -q "$BAKER_UNIT" || continue
     [ "$(journalctl -u "$BAKER_UNIT" --since "@$1" -o cat --no-pager | grep -c injected)" -gt 2 ] && return 0
   done
-  # slow chain (blocks minutes apart): accept "unit up, no errors" so a stall is not reported as a broken baker
-  age=$(( $(date +%s) - $(date -u -d "$(jq -r .timestamp <<<"$HEAD")" +%s) ))
+  # slow chain (blocks minutes apart): accept "unit up, no errors" so a stall is not reported as a broken baker.
+  # The head is read again HERE: the $HEAD from the start of the run is always 3+ minutes old by now,
+  # which made this exception pass on a healthy chain too (a baker that was up but not signing got through).
+  now_head=$(curl -sf $RPC/chains/main/blocks/head/header) || return 1
+  ts=$(jq -r '.timestamp // empty' <<<"$now_head"); [ -n "$ts" ] || return 1
+  age=$(( $(date +%s) - $(date -u -d "$ts" +%s) ))
   if [ "$age" -gt 120 ] && systemctl is-active -q "$BAKER_UNIT" &&
      [ "$(journalctl -u "$BAKER_UNIT" --since "@$1" -o cat --no-pager | grep -ciE 'error|exhausted')" = 0 ]; then
     log "chain head is ${age}s old; baker active with no errors - accepting without an injection"
