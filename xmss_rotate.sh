@@ -47,11 +47,26 @@ BAKER_UNIT=${BAKER_UNIT:-pqnet-baker}
 KEYS_FILE=${KEYS_FILE:-$PQ/baker_keys}   # EnvironmentFile of the baker unit: BAKER_KEYS="..."
 WEBHOOK_URL=${WEBHOOK_URL:-}         # optional Discord webhook for alerts
 HOSTLABEL=${HOSTLABEL:-$(hostname) quantumnet}
+# Docker mode: set BAKER_CONTAINER and the baker runs as a container instead of a systemd unit.
+# The container must read its key list from KEYS_FILE (see docs/DOCKER.md); octez-client then runs
+# in a throwaway container of DOCKER_IMAGE with the host dir $PQ mounted at CONTAINER_PQ.
+BAKER_CONTAINER=${BAKER_CONTAINER:-}
+DOCKER_IMAGE=${DOCKER_IMAGE:-}
+DOCKER_NET=${DOCKER_NET:-}
+CONTAINER_PQ=${CONTAINER_PQ:-/home/tezos/pqnet}
+CLIENT_RPC=${CLIENT_RPC:-$RPC}       # node RPC as seen from inside the client container
 SLOT_END=${SLOT_END:-131071}         # range for newly generated keys
 ROTATE_MIN=${ROTATE_MIN:-1440}       # register the spare when the active key has less than this left (24h)
 BURN=${BURN:-2.5}                    # slots/level floor for the ETA estimate (we measure ~2.2 at round 0)
+START_WAIT=${START_WAIT:-180}        # seconds to wait for the restarted baker to inject (loading tz6 keys is slow)
 
 [ -n "$DELEGATE" ] || { echo "[rotate] set DELEGATE in $CONFIG"; exit 1; }
+if [ -n "$BAKER_CONTAINER" ]; then
+  [ -n "$DOCKER_IMAGE" ] || { echo "[rotate] BAKER_CONTAINER is set: set DOCKER_IMAGE too"; exit 1; }
+  BAKER_NAME="container $BAKER_CONTAINER"
+else
+  BAKER_NAME=$BAKER_UNIT
+fi
 ENDS=$PQ/xmss_ends
 STAGE=$PQ/rotate-stage
 DISABLE=$PQ/rotate.disabled
@@ -81,9 +96,32 @@ Rotation is paused until someone looks: fix the cause, then rm $DISABLE to resum
 cl() { # base_dir args... -> octez-client as $RUN_AS, network banner stripped, exit status kept
   local dir=$1; shift
   local out rc
-  out=$(sudo -u "$RUN_AS" "$BIN/octez-client" --base-dir "$dir" --endpoint "$RPC" "$@" 2>&1); rc=$?
+  if [ -n "$BAKER_CONTAINER" ]; then
+    case $dir in "$PQ"/*) ;; *) echo "base dir $dir is not under $PQ (not mounted in the client container)"; return 1;; esac
+    out=$(docker run --rm ${DOCKER_NET:+--network "$DOCKER_NET"} -v "$PQ:$CONTAINER_PQ" -w "$CONTAINER_PQ" "$DOCKER_IMAGE"           octez-client --base-dir "$CONTAINER_PQ${dir#"$PQ"}" --endpoint "$CLIENT_RPC" "$@" 2>&1); rc=$?
+  else
+    out=$(sudo -u "$RUN_AS" "$BIN/octez-client" --base-dir "$dir" --endpoint "$RPC" "$@" 2>&1); rc=$?
+  fi
   printf '%s\n' "$out" | grep -v -e 'NOT the Tezos Mainnet' -e 'fundraiser keys' -e '^ *Warning: *$' -e '^ *$'
   return $rc
+}
+
+# --- baker control: systemd unit, or a docker container in docker mode ---
+baker_up() {
+  if [ -n "$BAKER_CONTAINER" ]; then [ "$(docker inspect -f '{{.State.Running}}' "$BAKER_CONTAINER" 2>/dev/null)" = true ]
+  else systemctl is-active -q "$BAKER_UNIT"; fi
+}
+baker_stop() {
+  if [ -n "$BAKER_CONTAINER" ]; then docker stop -t 30 "$BAKER_CONTAINER" >/dev/null
+  else systemctl stop "$BAKER_UNIT"; fi
+}
+baker_start() {
+  if [ -n "$BAKER_CONTAINER" ]; then docker start "$BAKER_CONTAINER" >/dev/null
+  else systemctl start "$BAKER_UNIT"; fi
+}
+baker_log_since() { # epoch -> baker log lines since then
+  if [ -n "$BAKER_CONTAINER" ]; then docker logs --since "$1" "$BAKER_CONTAINER" 2>&1
+  else journalctl -u "$BAKER_UNIT" --since "@$1" -o cat --no-pager; fi
 }
 
 # --- wallet lookups (read-only) ---
@@ -105,7 +143,7 @@ fi
 [ -f "$DISABLE" ] && [ "$MODE" = run ] && { log "disabled ($DISABLE)"; exit 0; }
 [ -d "$STATE_DIR/pre-merge" ] && fail "found $STATE_DIR/pre-merge: a previous PREPARE stopped the baker and did not finish (crash or power loss mid-merge). Compare the wallet files in $CLIENT ($WALLET_FILES) with that copy by hand. NEVER copy it back if the baker has run since (its slot counters are stale). When the wallet is right: rm -rf $STATE_DIR/pre-merge and start the baker."
 [ "$(curl -sf $RPC/chains/main/is_bootstrapped | jq -r .sync_state)" = synced ] || { log "node not synced - skip"; exit 0; }
-systemctl is-active -q "$BAKER_UNIT" || { log "$BAKER_UNIT not active - skip (watcher alerts on this)"; exit 0; }
+baker_up || { log "$BAKER_NAME not active - skip (watcher alerts on this)"; exit 0; }
 
 # seed the registered list once: every consensus key in the wallet that has ever signed
 # (slot > 0) counts as used; an unused key (slot 0) is kept as a candidate spare
@@ -159,7 +197,7 @@ if [ "$MODE" = run ] && [ -n "$L_ALIAS" ] && [ "$L_ALIAS" != "$ACTIVE" ]; then
       echo pending > "$STATE_DIR/unsigned"
     elif [ "$(cat "$STATE_DIR/unsigned")" != warned ]; then
       echo warned > "$STATE_DIR/unsigned"
-      post "XMSS key rotation: $ACTIVE active but NOT signing" 15105570 "**$ACTIVE** ($ACTIVE_PKH) replaced $L_ALIAS on-chain but its slot counter is still 0 after 10+ minutes. Check that $ACTIVE is in $KEYS_FILE and that $BAKER_UNIT was restarted with it."
+      post "XMSS key rotation: $ACTIVE active but NOT signing" 15105570 "**$ACTIVE** ($ACTIVE_PKH) replaced $L_ALIAS on-chain but its slot counter is still 0 after 10+ minutes. Check that $ACTIVE is in $KEYS_FILE and that $BAKER_NAME was restarted with it."
     fi
   fi
 fi
@@ -187,7 +225,7 @@ if [ -n "$PENDING" ]; then
   ACTION=WAIT
   for pa in $PENDING; do
     a=${pa%%:*}
-    in_list "$a" "$BK" || fail "pending consensus key ${pa} is NOT loaded in the baker - it will stop signing when that key activates. Add it to $KEYS_FILE and restart $BAKER_UNIT.
+    in_list "$a" "$BK" || fail "pending consensus key ${pa} is NOT loaded in the baker - it will stop signing when that key activates. Add it to $KEYS_FILE and restart $BAKER_NAME.
 $SUMMARY"
   done
 elif [ -z "$SPARE" ] || [ -n "$STALE" ] || ! in_list "$ACTIVE" "$BK"; then
@@ -202,12 +240,12 @@ if [ "$MODE" != run ]; then echo "action=$ACTION"; echo "$SUMMARY"; exit 0; fi
 log "action=$ACTION | $(tr '\n' ' ' <<<"$SUMMARY")"
 
 # --- act ---
-wait_injecting() { # since_epoch -> 0 when the baker injects again within 180s
+wait_injecting() { # since_epoch -> 0 when the baker injects again within START_WAIT seconds
   local i age now_head ts
-  for i in $(seq 1 36); do
+  for i in $(seq 1 $(( START_WAIT / 5 ))); do
     sleep 5
-    systemctl is-active -q "$BAKER_UNIT" || continue
-    [ "$(journalctl -u "$BAKER_UNIT" --since "@$1" -o cat --no-pager | grep -c injected)" -gt 2 ] && return 0
+    baker_up || continue
+    [ "$(baker_log_since "$1" | grep -c injected)" -gt 2 ] && return 0
   done
   # slow chain (blocks minutes apart): accept "unit up, no errors" so a stall is not reported as a broken baker.
   # The head is read again HERE: the $HEAD from the start of the run is always 3+ minutes old by now,
@@ -215,8 +253,8 @@ wait_injecting() { # since_epoch -> 0 when the baker injects again within 180s
   now_head=$(curl -sf $RPC/chains/main/blocks/head/header) || return 1
   ts=$(jq -r '.timestamp // empty' <<<"$now_head"); [ -n "$ts" ] || return 1
   age=$(( $(date +%s) - $(date -u -d "$ts" +%s) ))
-  if [ "$age" -gt 120 ] && systemctl is-active -q "$BAKER_UNIT" &&
-     [ "$(journalctl -u "$BAKER_UNIT" --since "@$1" -o cat --no-pager | grep -ciE 'error|exhausted')" = 0 ]; then
+  if [ "$age" -gt 120 ] && baker_up &&
+     [ "$(baker_log_since "$1" | grep -ciE 'error|exhausted')" = 0 ]; then
     log "chain head is ${age}s old; baker active with no errors - accepting without an injection"
     return 0
   fi
@@ -261,8 +299,8 @@ PREPARE)
   # 2) stop the baker - the live wallet is only touched while it is down
   touch "$MAINT"
   T0=$(date +%s)
-  systemctl stop "$BAKER_UNIT"
-  systemctl is-active -q "$BAKER_UNIT" && fail "$BAKER_UNIT did not stop."
+  baker_stop
+  baker_up && fail "$BAKER_NAME did not stop."
 
   if [ -n "$NEW" ]; then
     # 3) merge the staged key into the live wallet; keep a rollback copy only until the baker restarts
@@ -280,7 +318,7 @@ PREPARE)
     [ "$(jq -c '[.[] | {uri,slot}]' "$BAK/xmss_slots")" = "$(jq -c --argjson n "$(jq length "$BAK/xmss_slots")" '[.[:$n][] | {uri,slot}]' "$CLIENT/xmss_slots")" ] || ok=0
     if [ $ok != 1 ]; then
       for f in $WALLET_FILES; do cp -p "$BAK/$f" "$CLIENT/$f"; rm -f "$CLIENT/$f.new"; done   # baker was down: counters cannot have moved
-      rm -rf "$BAK"; systemctl start "$BAKER_UNIT"
+      rm -rf "$BAK"; baker_start
       fail "merging $NEW into the live wallet failed verification - rolled the wallet back and restarted the baker on the old key set. Staged key left in $STAGE."
     fi
     rm -rf "$BAK" "$STAGE"
@@ -289,13 +327,13 @@ PREPARE)
 
   # 4) new key set, start, confirm it signs again
   echo "BAKER_KEYS=\"$NEWKEYS\"" > "$KEYS_FILE"; chown "$RUN_AS:$RUN_AS" "$KEYS_FILE"
-  systemctl start "$BAKER_UNIT"
+  baker_start
   if wait_injecting "$T0"; then
     DOWN=$(( $(date +%s) - T0 ))
     post "XMSS key rotation: spare ready" 3066993 "${NEW:+Generated **$NEW** ($NEW_PKH). }Baker restarted with \`$NEWKEYS\` and is injecting again (~${DOWN}s down)${STALE:+; dropped retired key(s) $STALE}.
 $SUMMARY"
   else
-    fail "restarted $BAKER_UNIT with \`$NEWKEYS\` but it has not injected anything for 3 minutes."
+    fail "restarted $BAKER_NAME with \`$NEWKEYS\` but it has not injected anything for ${START_WAIT}s."
   fi
   rm -f "$MAINT"
   ;;

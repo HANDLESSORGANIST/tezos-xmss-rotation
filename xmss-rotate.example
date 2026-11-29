@@ -8,3 +8,10 @@ BAKER_UNIT=pqnet-baker             # systemd unit of the baker
 KEYS_FILE=/opt/pqnet/baker_keys    # BAKER_KEYS="mykey consensus-1" (read by the baker unit)
 # WEBHOOK_URL=https://discord.com/api/webhooks/...   # optional alerts
 # ROTATE_MIN=1440                  # minutes of signing left when the spare is registered (24h)
+# --- Docker mode (baker runs as a container, not a systemd unit; see docs/DOCKER.md) ---
+# BAKER_CONTAINER=pq-baker         # setting this turns docker mode on
+# DOCKER_IMAGE=tezos/tezos:octez-pq-871f30cb   # same image the baker runs; octez-client runs in it
+# DOCKER_NET=pqnet                 # docker network the node container is on
+# CLIENT_RPC=http://pq-l1:8732     # node RPC as seen from inside that network
+# CONTAINER_PQ=/home/tezos/pqnet   # where $PQ is mounted inside the containers
+# (in docker mode PQ is the HOST dir holding client/ and baker_keys, RUN_AS the host user with the image's uid)
