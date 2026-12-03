@@ -57,12 +57,13 @@ WEBHOOK_URL=${WEBHOOK_URL:-}         # optional Discord webhook for alerts
 HOSTLABEL=${HOSTLABEL:-$(hostname) quantumnet}
 # Docker mode: set BAKER_CONTAINER and the baker runs as a container instead of a systemd unit.
 # The container must read its key list from KEYS_FILE (see docs/DOCKER.md); octez-client then runs
-# in a throwaway container of DOCKER_IMAGE with the host dir $PQ mounted at CONTAINER_PQ.
+# in a throwaway container of DOCKER_IMAGE with only the wallet dir it needs mounted.
 BAKER_CONTAINER=${BAKER_CONTAINER:-}
 DOCKER_IMAGE=${DOCKER_IMAGE:-}
 DOCKER_NET=${DOCKER_NET:-}
-CONTAINER_PQ=${CONTAINER_PQ:-/home/tezos/pqnet}
 CLIENT_RPC=${CLIENT_RPC:-$RPC}       # node RPC as seen from inside the client container
+CLIENT_CPUS=${CLIENT_CPUS:-1}        # caps for that client container
+CLIENT_MEM=${CLIENT_MEM:-1g}
 SLOT_END=${SLOT_END:-131071}         # range for newly generated keys
 ROTATE_MIN=${ROTATE_MIN:-1440}       # register the spare when the active key has less than this left (24h)
 BURN=${BURN:-2.5}                    # slots/level floor for the ETA estimate (we measure ~2.2 at round 0)
@@ -90,7 +91,8 @@ LOCK=${XMSS_LOCK:-/run/xmss-rotate.lock}
 WALLET_FILES="secret_keys public_keys public_key_hashs xmss_slots"
 
 MODE=${1:-run}
-mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
+# status is read-only (it takes no lock, so it must not write state a timer run could be using)
+[ "$MODE" = status ] || { mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"; }
 
 log() { echo "[rotate] $*"; }
 post() { # title color description -> 0 only when Discord accepted it (or there is no webhook)
@@ -103,7 +105,7 @@ post() { # title color description -> 0 only when Discord accepted it (or there 
     { log "Discord post FAILED: $1"; return 1; }
 }
 fail() { # alert, PAUSE (so the timer does not retry a broken step every 10 min), exit
-  [ "$MODE" = run ] && touch "$DISABLE"
+  [ "$MODE" = run ] && pause_flag
   # the reminder clock starts only if this alert got through; otherwise the next run re-alerts
   post "XMSS key rotation FAILED - PAUSED" 15158332 "$1
 Rotation is paused until someone looks: fix the cause, then rm $DISABLE to resume. Reminders every ${REMIND_HOURS} h until then." &&
@@ -114,10 +116,13 @@ cl() { # base_dir args... -> octez-client as $RUN_AS, network banner stripped, e
   local dir=$1; shift
   local out rc cname
   if [ -n "$BAKER_CONTAINER" ]; then
-    case $dir in "$PQ"/*) ;; *) echo "base dir $dir is not under $PQ (not mounted in the client container)"; return 1;; esac
+    # only the one wallet dir is mounted, and the container is capped so it cannot starve
+    # the baker (or anything else on the host)
     cname=xmss-rotate-cl-$$-$RANDOM
-    out=$(timeout "$CL_TIMEOUT" docker run --rm --name "$cname" ${DOCKER_NET:+--network "$DOCKER_NET"} -v "$PQ:$CONTAINER_PQ" -w "$CONTAINER_PQ" "$DOCKER_IMAGE" \
-          octez-client --base-dir "$CONTAINER_PQ${dir#"$PQ"}" --endpoint "$CLIENT_RPC" "$@" 2>&1); rc=$?
+    out=$(timeout "$CL_TIMEOUT" docker run --rm --name "$cname" ${DOCKER_NET:+--network "$DOCKER_NET"} \
+          --cpus "$CLIENT_CPUS" --memory "$CLIENT_MEM" --pids-limit 256 \
+          -v "$dir:/xmss-wallet" -w /xmss-wallet "$DOCKER_IMAGE" \
+          octez-client --base-dir /xmss-wallet --endpoint "$CLIENT_RPC" "$@" 2>&1); rc=$?
     # killing the docker CLI does not stop the container: remove it so it cannot finish later
     [ $rc = 124 ] && docker rm -f "$cname" >/dev/null 2>&1
   else
@@ -164,9 +169,23 @@ all_slots() { # "alias slot" for every key in the wallet that has an XMSS counte
 baker_keys() { grep -oP '^BAKER_KEYS="\K[^"]*' "$KEYS_FILE"; }
 in_list()  { case " $2 " in *" $1 "*) return 0;; esac; return 1; }
 
+# --- writing into $PQ as root ---
+# $PQ belongs to the baker user, so root never writes through a path there that could be a
+# symlink: every file is built under a fresh mktemp name in the same dir, flushed to disk,
+# then renamed over the target (rename replaces a symlink instead of following it).
+put_file() { # path content -> atomic, owned by RUN_AS, keeps the old mode (600 if new)
+  local p=$1 m t
+  m=$(stat -c %a "$p" 2>/dev/null); [ -L "$p" ] || [ -z "$m" ] && m=600
+  t=$(mktemp "$p.XXXXXX") || return 1
+  if printf '%s\n' "$2" > "$t" && chown "$RUN_AS:$RUN_AS" "$t" && chmod "$m" "$t" && sync "$t" &&
+     mv -f "$t" "$p"; then sync "$(dirname "$p")"; return 0; fi
+  rm -f "$t"; return 1
+}
+pause_flag() { [ -L "$DISABLE" ] && rm -f "$DISABLE"; touch "$DISABLE"; }
+
 rewind() { # message -> a slot counter went backwards: stop signing NOW, pause, alert, exit
   local why=$1
-  baker_stop; touch "$DISABLE"
+  baker_stop; pause_flag
   [ -f "$SLOTS" ] && mv -f "$SLOTS" "$SLOTS.rewind-$(date -u +%Y%m%dT%H%M%SZ)"   # evidence; next comparison starts fresh
   post "XMSS SLOT COUNTER WENT BACKWARDS - BAKER STOPPED" 15158332 "$why
 A lower counter means the key would sign slots it has already used (forgery risk). $BAKER_NAME is STOPPED and rotation is paused.
@@ -207,7 +226,7 @@ fi
 [ "$MODE" = run ] && check_slots      # before anything else, even while paused
 if [ -f "$DISABLE" ]; then
   if [ "$MODE" = run ]; then paused_reminder; log "disabled ($DISABLE)"; exit 0; fi
-else
+elif [ "$MODE" = run ]; then
   rm -f "$REMINDED"
 fi
 [ -d "$STATE_DIR/pre-merge" ] && fail "found $STATE_DIR/pre-merge: a previous PREPARE stopped the baker and did not finish (crash or power loss mid-merge). Compare the wallet files in $CLIENT ($WALLET_FILES) with that copy by hand. NEVER copy it back if the baker has run since (its slot counters are stale). When the wallet is right: rm -rf $STATE_DIR/pre-merge and start the baker."
@@ -215,13 +234,19 @@ fi
 baker_up || { log "$BAKER_NAME not active - skip (watcher alerts on this)"; exit 0; }
 
 # seed the registered list once: every consensus key in the wallet that has ever signed
-# (slot > 0) counts as used; an unused key (slot 0) is kept as a candidate spare
-if [ ! -f "$REGISTERED" ]; then
-  : > "$REGISTERED"
+# (slot > 0) counts as used; an unused key (slot 0) is kept as a candidate spare.
+# Only a locked "run" writes the file; status / dry-run use the same list in memory.
+if [ -f "$REGISTERED" ]; then
+  REG=$(tr '\n' ' ' < "$REGISTERED")
+else
+  REG=""
   for k in $(jq -r '.[].name' "$CLIENT/public_key_hashs" | grep -v "^$MANAGER\$"); do
-    sl=$(slot_of "$k"); [ -n "$sl" ] && [ "$sl" != 0 ] && echo "$k" >> "$REGISTERED"
+    sl=$(slot_of "$k"); [ -n "$sl" ] && [ "$sl" != 0 ] && REG="$REG$k "
   done
-  log "seeded $REGISTERED: $(tr '\n' ' ' < "$REGISTERED")"
+  if [ "$MODE" = run ]; then
+    printf '%s' "$REG" | tr ' ' '\n' > "$REGISTERED"
+    log "seeded $REGISTERED: $REG"
+  fi
 fi
 
 # --- read chain + wallet ---
@@ -235,7 +260,6 @@ ACTIVE=$(alias_of "$ACTIVE_PKH")
 PENDING=""; for p in $(jq -r '.pendings[]?.pkh' <<<"$CK"); do PENDING="$PENDING $(alias_of "$p"):$p"; done
 PENDING=${PENDING# }
 BK=$(baker_keys)
-REG=$(tr '\n' ' ' < "$REGISTERED")
 
 SLOT=$(slot_of "$ACTIVE"); END=$(end_of "$ACTIVE")
 END_NOTE=""; end_known "$ACTIVE" || END_NOTE=" (ASSUMED - $ACTIVE is not in $ENDS; add \"$ACTIVE <last slot>\" if it was generated with a different --xmss-slot-end)"
@@ -364,7 +388,9 @@ PREPARE)
     NEW=consensus-$(( ${N:-0} + 1 ))
     [ -n "$(pkh_of "$NEW")" ] && fail "alias $NEW already exists in the wallet."
     # 1) generate in a staging wallet while the baker keeps running (~30s)
-    rm -rf "$STAGE"; install -d -o "$RUN_AS" -g "$RUN_AS" -m 700 "$STAGE"
+    rm -rf "$STAGE" "$STAGE".*   # leftovers of an earlier failed run
+    STAGE=$(mktemp -d "$STAGE.XXXXXX") || fail "could not create a staging dir under $PQ."
+    chown "$RUN_AS:$RUN_AS" "$STAGE"
     OUT=$(cl "$STAGE" gen keys "$NEW" --sig xmss --xmss-slot-start 0 --xmss-slot-end "$SLOT_END") ||
       { rm -rf "$STAGE"; fail "gen keys $NEW failed: $(tail -c 800 <<<"$OUT")"; }
     NEW_PKH=$(pkh_of "$NEW" "$STAGE")
@@ -376,37 +402,56 @@ PREPARE)
 
   # 2) stop the baker - the live wallet is only touched while it is down
   touch "$MAINT"
+  trap 'rm -f "$MAINT"' EXIT   # however this run ends, the watcher must not stay muted
   T0=$(date +%s)
   baker_stop
   baker_up && fail "$BAKER_NAME did not stop."
+  # the signing check reads the baker log from here on: injections the old process logged
+  # while it was shutting down must not count as the restarted baker working
+  T1=$(( $(date +%s) + 1 ))
 
   if [ -n "$NEW" ]; then
     # 3) merge the staged key into the live wallet; keep a rollback copy only until the baker restarts
     BAK=$STATE_DIR/pre-merge; rm -rf "$BAK"; install -d -m 700 "$BAK"
     for f in $WALLET_FILES; do cp -p "$CLIENT/$f" "$BAK/$f"; done
-    ok=1
+    ok=1; declare -A TMP=()
     for f in $WALLET_FILES; do
-      jq -s '.[0] + .[1]' "$CLIENT/$f" "$STAGE/$f" > "$CLIENT/$f.new" || { ok=0; break; }
-      chown "$RUN_AS:$RUN_AS" "$CLIENT/$f.new"; chmod 600 "$CLIENT/$f.new"
+      TMP[$f]=$(mktemp "$CLIENT/.$f.XXXXXX") || { ok=0; break; }
+      jq -s '.[0] + .[1]' "$CLIENT/$f" "$STAGE/$f" > "${TMP[$f]}" || { ok=0; break; }
+      chown "$RUN_AS:$RUN_AS" "${TMP[$f]}"; chmod 600 "${TMP[$f]}"
     done
-    [ $ok = 1 ] && for f in $WALLET_FILES; do mv -f "$CLIENT/$f.new" "$CLIENT/$f"; done
+    if [ $ok = 1 ]; then
+      sync "${TMP[@]}"   # on disk before the renames: a power cut leaves old or new, never empty
+      for f in $WALLET_FILES; do mv -f "${TMP[$f]}" "$CLIENT/$f"; done
+      sync "$CLIENT"
+    fi
+    for t in "${TMP[@]}"; do rm -f "$t"; done   # only leftovers of a failed build remain
     # verify: new key present at slot 0, every existing slot counter unchanged
     [ "$(pkh_of "$NEW")" = "$NEW_PKH" ] || ok=0
     [ "$(slot_of "$NEW")" = 0 ] || ok=0
     [ "$(jq -c '[.[] | {uri,slot}]' "$BAK/xmss_slots")" = "$(jq -c --argjson n "$(jq length "$BAK/xmss_slots")" '[.[:$n][] | {uri,slot}]' "$CLIENT/xmss_slots")" ] || ok=0
     if [ $ok != 1 ]; then
-      for f in $WALLET_FILES; do cp -p "$BAK/$f" "$CLIENT/$f"; rm -f "$CLIENT/$f.new"; done   # baker was down: counters cannot have moved
+      # baker was down: counters cannot have moved since the copy
+      for f in $WALLET_FILES; do
+        t=$(mktemp "$CLIENT/.$f.XXXXXX") && cp -p "$BAK/$f" "$t" && sync "$t" && mv -f "$t" "$CLIENT/$f" ||
+          fail "rolling back $f after a failed merge did not complete. The baker is STOPPED; the good copy is in $BAK. Restore it by hand (baker still stopped), then rm -rf $BAK and start the baker."
+      done
+      sync "$CLIENT"
       rm -rf "$BAK"; baker_start
       fail "merging $NEW into the live wallet failed verification - rolled the wallet back and restarted the baker on the old key set. Staged key left in $STAGE."
     fi
     rm -rf "$BAK" "$STAGE"
-    grep -q "^$NEW " "$ENDS" 2>/dev/null || echo "$NEW $SLOT_END" >> "$ENDS"
+    grep -q "^$NEW " "$ENDS" 2>/dev/null ||
+      put_file "$ENDS" "$( [ -f "$ENDS" ] && cat "$ENDS"; echo "$NEW $SLOT_END")" ||
+      log "could not add $NEW to $ENDS (status will mark its end ASSUMED)"
   fi
 
   # 4) new key set, start, confirm it signs again
-  echo "BAKER_KEYS=\"$NEWKEYS\"" > "$KEYS_FILE"; chown "$RUN_AS:$RUN_AS" "$KEYS_FILE"
+  put_file "$KEYS_FILE" "BAKER_KEYS=\"$NEWKEYS\"" ||
+    fail "could not write $KEYS_FILE. $BAKER_NAME is STOPPED. Wallet is fine; set BAKER_KEYS=\"$NEWKEYS\" in $KEYS_FILE by hand and start the baker."
+  while [ "$(date +%s)" -lt "$T1" ]; do sleep 0.2; done
   baker_start
-  if wait_injecting "$T0"; then
+  if wait_injecting "$T1"; then
     DOWN=$(( $(date +%s) - T0 ))
     post "XMSS key rotation: spare ready" 3066993 "${NEW:+Generated **$NEW** ($NEW_PKH). }Baker restarted with \`$NEWKEYS\` and is injecting again (~${DOWN}s down)${STALE:+; dropped retired key(s) $STALE}.
 $SUMMARY"

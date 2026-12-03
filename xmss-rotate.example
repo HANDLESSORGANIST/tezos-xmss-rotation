@@ -20,5 +20,6 @@ KEYS_FILE=/opt/pqnet/baker_keys    # BAKER_KEYS="mykey consensus-1" (read by the
 # DOCKER_IMAGE=tezos/tezos:octez-pq-871f30cb   # same image the baker runs; octez-client runs in it
 # DOCKER_NET=pqnet                 # docker network the node container is on
 # CLIENT_RPC=http://pq-l1:8732     # node RPC as seen from inside that network
-# CONTAINER_PQ=/home/tezos/pqnet   # where $PQ is mounted inside the containers
+# CLIENT_CPUS=1                    # caps for the throwaway octez-client container
+# CLIENT_MEM=1g
 # (in docker mode PQ is the HOST dir holding client/ and baker_keys, RUN_AS the host user with the image's uid)

@@ -6,12 +6,14 @@ The script normally controls a systemd unit. If your baker runs as a container i
 
 - `docker stop -t 30` / `docker start` instead of `systemctl stop/start`
 - `docker logs --since` instead of `journalctl` to confirm the baker is injecting again
-- `octez-client` in a throwaway container of `DOCKER_IMAGE`, with the host dir `$PQ`
-  mounted at `CONTAINER_PQ`, on `DOCKER_NET`, talking to `CLIENT_RPC`
+- `octez-client` in a throwaway container of `DOCKER_IMAGE`, with only the wallet dir that
+  call needs mounted (the live `$PQ/client`, or the staging dir for a new key), on
+  `DOCKER_NET`, talking to `CLIENT_RPC`
 
 The image in `DOCKER_IMAGE` must already be pulled (the script does not pull it). Each client
-container gets the whole `$PQ` dir mounted read-write, the same access the baker container
-has. It is named `xmss-rotate-cl-*` and removed if it hits `CL_TIMEOUT`.
+container is capped (`CLIENT_CPUS`, default 1; `CLIENT_MEM`, default 1g; 256 processes) so a
+misbehaving client cannot starve the baker or anything else on the host. It is named
+`xmss-rotate-cl-*` and removed if it hits `CL_TIMEOUT`.
 
 The script itself still runs on the host as root from the systemd timer, and still reads the
 wallet JSON files directly from `$PQ/client`. `RPC` must be the node RPC as reachable from the
