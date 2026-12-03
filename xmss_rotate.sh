@@ -10,7 +10,9 @@
 #              wallet, set the key list to "<manager> <active> <spare>", start the baker.
 #              This is the ONLY restart, once per rotation.
 #   REGISTER : active key has < ROTATE_MIN minutes of slots left -> set consensus key to the spare
-#              (no restart: the baker already holds it; registering burns no XMSS slot).
+#              (no restart: the baker already holds it). Registering is signed by the tz5 manager and
+#              has burned no XMSS slot in every rotation so far (observed, not documented);
+#              the script verifies that around the call.
 #   WAIT     : a replacement is pending -> nothing to do; after it activates the old key is
 #              "retired" and the next run PREPAREs (drops the old key, loads a fresh spare).
 #
@@ -19,8 +21,14 @@
 #   - key aliases only count up (consensus-N) and old keys are never deleted or re-registered
 #   - wallet copies taken for a failed-merge rollback are deleted before the baker restarts
 #   - key operations are never retried automatically; any failure alerts and PAUSES the
-#     script (it creates $PQ/rotate.disabled; rm it to resume after looking)
+#     script (it creates $PQ/rotate.disabled; rm it to resume after looking). While paused it
+#     re-alerts every REMIND_HOURS with the active key's remaining slots.
 #   - touch $PQ/rotate.disabled to pause by hand
+#   - every run (even paused) compares each key's slot counter with the last run; a counter
+#     that went DOWN (restored/copied wallet) STOPS the baker, pauses, and alerts
+#   - registering the spare is checked the same way: the active counter must not go down and
+#     the spare must still be at slot 0 afterwards (no octez-client call may rewind a key)
+#   - every octez-client call has a timeout (CL_TIMEOUT); a hang fails and pauses
 #
 # Burn rate: ~2 slots per level at round 0, plus one more per extra round. During a network
 # stall (rounds 30+) we measured ~14 slots/level. The script measures the real rate between
@@ -59,6 +67,9 @@ SLOT_END=${SLOT_END:-131071}         # range for newly generated keys
 ROTATE_MIN=${ROTATE_MIN:-1440}       # register the spare when the active key has less than this left (24h)
 BURN=${BURN:-2.5}                    # slots/level floor for the ETA estimate (we measure ~2.2 at round 0)
 START_WAIT=${START_WAIT:-180}        # seconds to wait for the restarted baker to inject (loading tz6 keys is slow)
+CL_TIMEOUT=${CL_TIMEOUT:-300}        # seconds before an octez-client call is killed (fail + pause)
+REMIND_HOURS=${REMIND_HOURS:-4}      # while paused, re-alert this often
+CURL="curl -sf --max-time 20"        # every RPC call; a hung node must not hold the lock
 
 [ -n "$DELEGATE" ] || { echo "[rotate] set DELEGATE in $CONFIG"; exit 1; }
 if [ -n "$BAKER_CONTAINER" ]; then
@@ -70,38 +81,50 @@ fi
 ENDS=$PQ/xmss_ends
 STAGE=$PQ/rotate-stage
 DISABLE=$PQ/rotate.disabled
-STATE_DIR=/var/lib/xmss-rotate
+STATE_DIR=${XMSS_STATE_DIR:-/var/lib/xmss-rotate}   # env overrides are for testing only
 REGISTERED=$STATE_DIR/registered   # every alias ever set as consensus key - never offered as a spare again
-MAINT=/run/xmss-rotate.maint       # a watcher can stay quiet while this is fresh
-LOCK=/run/xmss-rotate.lock
+SLOTS=$STATE_DIR/slots             # "alias slot" per XMSS key at the last run (rewind check)
+REMINDED=$STATE_DIR/paused_reminder   # mtime = last "still paused" alert
+MAINT=${XMSS_MAINT:-/run/xmss-rotate.maint}       # a watcher can stay quiet while this is fresh
+LOCK=${XMSS_LOCK:-/run/xmss-rotate.lock}
 WALLET_FILES="secret_keys public_keys public_key_hashs xmss_slots"
 
 MODE=${1:-run}
 mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
 
 log() { echo "[rotate] $*"; }
-post() { # title color description
+post() { # title color description -> 0 only when Discord accepted it (or there is no webhook)
   log "$1 - $3"
   [ "$MODE" = run ] || return 0
   [ -z "$WEBHOOK_URL" ] && return 0
   jq -n --arg t "$1" --argjson c "$2" --arg d "$3" --arg f "$HOSTLABEL" \
-    '{embeds:[{title:$t,color:$c,description:$d,footer:{text:$f}}]}' |
-    curl -s -o /dev/null -H "Content-Type: application/json" -d @- "$WEBHOOK_URL"
+    '{embeds:[{title:$t,color:$c,description:$d[:4000],footer:{text:$f}}]}' |
+    curl -sf --max-time 20 -o /dev/null -H "Content-Type: application/json" -d @- "$WEBHOOK_URL" ||
+    { log "Discord post FAILED: $1"; return 1; }
 }
 fail() { # alert, PAUSE (so the timer does not retry a broken step every 10 min), exit
   [ "$MODE" = run ] && touch "$DISABLE"
+  # the reminder clock starts only if this alert got through; otherwise the next run re-alerts
   post "XMSS key rotation FAILED - PAUSED" 15158332 "$1
-Rotation is paused until someone looks: fix the cause, then rm $DISABLE to resume."; exit 1; }
+Rotation is paused until someone looks: fix the cause, then rm $DISABLE to resume. Reminders every ${REMIND_HOURS} h until then." &&
+    [ "$MODE" = run ] && touch "$REMINDED"
+  exit 1; }
 
 cl() { # base_dir args... -> octez-client as $RUN_AS, network banner stripped, exit status kept
   local dir=$1; shift
-  local out rc
+  local out rc cname
   if [ -n "$BAKER_CONTAINER" ]; then
     case $dir in "$PQ"/*) ;; *) echo "base dir $dir is not under $PQ (not mounted in the client container)"; return 1;; esac
-    out=$(docker run --rm ${DOCKER_NET:+--network "$DOCKER_NET"} -v "$PQ:$CONTAINER_PQ" -w "$CONTAINER_PQ" "$DOCKER_IMAGE"           octez-client --base-dir "$CONTAINER_PQ${dir#"$PQ"}" --endpoint "$CLIENT_RPC" "$@" 2>&1); rc=$?
+    cname=xmss-rotate-cl-$$-$RANDOM
+    out=$(timeout "$CL_TIMEOUT" docker run --rm --name "$cname" ${DOCKER_NET:+--network "$DOCKER_NET"} -v "$PQ:$CONTAINER_PQ" -w "$CONTAINER_PQ" "$DOCKER_IMAGE" \
+          octez-client --base-dir "$CONTAINER_PQ${dir#"$PQ"}" --endpoint "$CLIENT_RPC" "$@" 2>&1); rc=$?
+    # killing the docker CLI does not stop the container: remove it so it cannot finish later
+    [ $rc = 124 ] && docker rm -f "$cname" >/dev/null 2>&1
   else
-    out=$(sudo -u "$RUN_AS" "$BIN/octez-client" --base-dir "$dir" --endpoint "$RPC" "$@" 2>&1); rc=$?
+    out=$(timeout "$CL_TIMEOUT" sudo -u "$RUN_AS" "$BIN/octez-client" --base-dir "$dir" --endpoint "$RPC" "$@" 2>&1); rc=$?
   fi
+  [ $rc = 124 ] && out="$out
+octez-client TIMED OUT after ${CL_TIMEOUT}s and was killed"
   printf '%s\n' "$out" | grep -v -e 'NOT the Tezos Mainnet' -e 'fundraiser keys' -e '^ *Warning: *$' -e '^ *$'
   return $rc
 }
@@ -132,17 +155,63 @@ slot_of()  { # alias [dir]
   uri=$(jq -r --arg a "$1" '.[] | select(.name==$a) | .value' "$dir/secret_keys")
   [ -n "$uri" ] && jq -r --arg u "$uri" '.[] | select(.uri==$u) | .slot' "$dir/xmss_slots"
 }
+end_known() { awk -v a="$1" '$1==a {f=1} END{exit !f}' "$ENDS" 2>/dev/null; }
 end_of()   { local e; e=$(awk -v a="$1" '$1==a {print $2}' "$ENDS" 2>/dev/null); echo "${e:-131071}"; }
+all_slots() { # "alias slot" for every key in the wallet that has an XMSS counter
+  jq -rn --slurpfile s "$CLIENT/secret_keys" --slurpfile x "$CLIENT/xmss_slots" \
+    '($x[0] | map({(.uri): .slot}) | add // {}) as $m | $s[0][] | select($m[.value] != null) | "\(.name) \($m[.value])"' 2>/dev/null
+}
 baker_keys() { grep -oP '^BAKER_KEYS="\K[^"]*' "$KEYS_FILE"; }
 in_list()  { case " $2 " in *" $1 "*) return 0;; esac; return 1; }
+
+rewind() { # message -> a slot counter went backwards: stop signing NOW, pause, alert, exit
+  local why=$1
+  baker_stop; touch "$DISABLE"
+  [ -f "$SLOTS" ] && mv -f "$SLOTS" "$SLOTS.rewind-$(date -u +%Y%m%dT%H%M%SZ)"   # evidence; next comparison starts fresh
+  post "XMSS SLOT COUNTER WENT BACKWARDS - BAKER STOPPED" 15158332 "$why
+A lower counter means the key would sign slots it has already used (forgery risk). $BAKER_NAME is STOPPED and rotation is paused.
+Do NOT start the baker until each listed key's counter in $CLIENT/xmss_slots is back at or above its old value (edit it while the baker is stopped), or that key is retired. Old values are in $SLOTS.rewind-*. Then rm $DISABLE and start the baker." &&
+    touch "$REMINDED"
+  exit 1
+}
+check_slots() { # run mode only: compare every XMSS counter with the previous run
+  local now bad
+  now=$(all_slots); [ -n "$now" ] || return 0
+  if [ -f "$SLOTS" ]; then
+    bad=$(awk 'NR==FNR {old[$1]=$2; next} ($1 in old) && $2+0 < old[$1]+0 {printf "%s: %s -> %s\n", $1, old[$1], $2}' "$SLOTS" - <<<"$now")
+    [ -n "$bad" ] && rewind "Slot counter(s) LOWER than at the last run (10 min ago):
+$bad"
+  fi
+  printf '%s\n' "$now" > "$SLOTS.tmp" && mv -f "$SLOTS.tmp" "$SLOTS"
+}
+paused_reminder() { # run mode, paused: re-alert every REMIND_HOURS with what is at stake
+  local ck a s e d info=""
+  [ -f "$REMINDED" ] && [ $(( $(date +%s) - $(stat -c %Y "$REMINDED") )) -lt $(( REMIND_HOURS * 3600 )) ] && return 0
+  if ck=$($CURL "$RPC/chains/main/blocks/head/context/delegates/$DELEGATE/consensus_key"); then
+    a=$(alias_of "$(jq -r .active.pkh <<<"$ck")"); s=$(slot_of "$a" 2>/dev/null)
+    if [ -n "$a" ] && [ -n "$s" ]; then
+      e=$(end_of "$a")
+      d=$($CURL "$RPC/chains/main/blocks/head/context/constants" | jq -r '.minimal_block_delay|tonumber' 2>/dev/null); d=${d:-6}
+      info="Active key **$a**: $(( e - s + 1 )) slots left, about $(awk -v r=$(( e - s + 1 )) -v b=$BURN -v d=$d 'BEGIN{printf "%.1f", r/b*d/3600}') h at ${BURN}/level. It will NOT be replaced while paused."
+      [ -n "$(jq -r '.pendings[]?.pkh' <<<"$ck")" ] && info="$info A replacement is already pending on-chain."
+    fi
+  fi
+  post "XMSS key rotation STILL PAUSED" 15158332 "Paused since $(date -u -d "@$(stat -c %Y "$DISABLE")" '+%Y-%m-%d %H:%M UTC'). ${info:-Could not read the active key from the node.}
+Fix the cause, then rm $DISABLE to resume." && touch "$REMINDED"
+}
 
 # --- preconditions ---
 if [ "$MODE" != status ]; then
   exec 9>"$LOCK"; flock -n 9 || { log "another run holds the lock"; exit 0; }
 fi
-[ -f "$DISABLE" ] && [ "$MODE" = run ] && { log "disabled ($DISABLE)"; exit 0; }
+[ "$MODE" = run ] && check_slots      # before anything else, even while paused
+if [ -f "$DISABLE" ]; then
+  if [ "$MODE" = run ]; then paused_reminder; log "disabled ($DISABLE)"; exit 0; fi
+else
+  rm -f "$REMINDED"
+fi
 [ -d "$STATE_DIR/pre-merge" ] && fail "found $STATE_DIR/pre-merge: a previous PREPARE stopped the baker and did not finish (crash or power loss mid-merge). Compare the wallet files in $CLIENT ($WALLET_FILES) with that copy by hand. NEVER copy it back if the baker has run since (its slot counters are stale). When the wallet is right: rm -rf $STATE_DIR/pre-merge and start the baker."
-[ "$(curl -sf $RPC/chains/main/is_bootstrapped | jq -r .sync_state)" = synced ] || { log "node not synced - skip"; exit 0; }
+[ "$($CURL $RPC/chains/main/is_bootstrapped | jq -r .sync_state)" = synced ] || { log "node not synced - skip"; exit 0; }
 baker_up || { log "$BAKER_NAME not active - skip (watcher alerts on this)"; exit 0; }
 
 # seed the registered list once: every consensus key in the wallet that has ever signed
@@ -156,9 +225,9 @@ if [ ! -f "$REGISTERED" ]; then
 fi
 
 # --- read chain + wallet ---
-CK=$(curl -sf $RPC/chains/main/blocks/head/context/delegates/$DELEGATE/consensus_key) || { log "consensus_key RPC failed"; exit 0; }
-CONST=$(curl -sf $RPC/chains/main/blocks/head/context/constants); [ -n "$CONST" ] || { log "constants RPC failed"; exit 0; }
-HEAD=$(curl -sf $RPC/chains/main/blocks/head/header); [ -n "$HEAD" ] || { log "head RPC failed"; exit 0; }
+CK=$($CURL $RPC/chains/main/blocks/head/context/delegates/$DELEGATE/consensus_key) || { log "consensus_key RPC failed"; exit 0; }
+CONST=$($CURL $RPC/chains/main/blocks/head/context/constants); [ -n "$CONST" ] || { log "constants RPC failed"; exit 0; }
+HEAD=$($CURL $RPC/chains/main/blocks/head/header); [ -n "$HEAD" ] || { log "head RPC failed"; exit 0; }
 HEAD_LEVEL=$(jq -r .level <<<"$HEAD")
 ACTIVE_PKH=$(jq -r '.active.pkh' <<<"$CK")
 ACTIVE=$(alias_of "$ACTIVE_PKH")
@@ -169,6 +238,7 @@ BK=$(baker_keys)
 REG=$(tr '\n' ' ' < "$REGISTERED")
 
 SLOT=$(slot_of "$ACTIVE"); END=$(end_of "$ACTIVE")
+END_NOTE=""; end_known "$ACTIVE" || END_NOTE=" (ASSUMED - $ACTIVE is not in $ENDS; add \"$ACTIVE <last slot>\" if it was generated with a different --xmss-slot-end)"
 [ -n "$SLOT" ] || fail "no XMSS slot counter found for active key $ACTIVE."
 REMAIN=$(( END - SLOT + 1 )); [ "$REMAIN" -lt 0 ] && REMAIN=0
 DELAY=$(jq -r '.minimal_block_delay|tonumber' <<<"$CONST")
@@ -217,7 +287,7 @@ for k in $BK; do
 done
 STALE=${STALE# }
 
-SUMMARY="Before this run - active **$ACTIVE**: slot $SLOT of $END, $REMAIN left (~${ETA_MIN} min at ${BURN_EFF}/level; rotate below ${THRESH} min or ${MIN_SLOTS} slots; activation lead ${LEAD_MIN} min = ${LEAD_LEVELS} levels).
+SUMMARY="Before this run - active **$ACTIVE**: slot $SLOT of $END$END_NOTE, $REMAIN left (~${ETA_MIN} min at ${BURN_EFF}/level; rotate below ${THRESH} min or ${MIN_SLOTS} slots; activation lead ${LEAD_MIN} min = ${LEAD_LEVELS} levels).
 Spare: ${SPARE:-none}. Pending: ${PENDING:-none}. Retired still loaded: ${STALE:-none}. baker_keys: $BK"
 
 # --- decide ---
@@ -250,7 +320,7 @@ wait_injecting() { # since_epoch -> 0 when the baker injects again within START_
   # slow chain (blocks minutes apart): accept "unit up, no errors" so a stall is not reported as a broken baker.
   # The head is read again HERE: the $HEAD from the start of the run is always 3+ minutes old by now,
   # which made this exception pass on a healthy chain too (a baker that was up but not signing got through).
-  now_head=$(curl -sf $RPC/chains/main/blocks/head/header) || return 1
+  now_head=$($CURL $RPC/chains/main/blocks/head/header) || return 1
   ts=$(jq -r '.timestamp // empty' <<<"$now_head"); [ -n "$ts" ] || return 1
   age=$(( $(date +%s) - $(date -u -d "$ts" +%s) ))
   if [ "$age" -gt 120 ] && baker_up &&
@@ -267,11 +337,19 @@ IDLE|WAIT) exit 0 ;;
 REGISTER)
   SPARE_PKH=$(pkh_of "$SPARE")
   echo "$SPARE" >> "$REGISTERED"   # record first: never offer this alias as a spare again
-  OUT=$(cl "$CLIENT" set consensus key for "$MANAGER" to "$SPARE") || fail "set consensus key for $MANAGER to $SPARE returned an error:
+  # octez-client runs on the LIVE wallet here while the baker signs. That must never move a
+  # counter backwards (active) or burn a slot of the spare; check both around the call.
+  A0=$(slot_of "$ACTIVE"); S0=$(slot_of "$SPARE")
+  OUT=$(cl "$CLIENT" set consensus key for "$MANAGER" to "$SPARE"); RC=$?
+  A1=$(slot_of "$ACTIVE"); S1=$(slot_of "$SPARE")
+  if [ -z "$A1" ] || [ "$A1" -lt "$A0" ] || [ "$S1" != "$S0" ]; then
+    rewind "Registering $SPARE changed XMSS counters it must not touch: active $ACTIVE $A0 -> ${A1:-missing}, spare $SPARE $S0 -> ${S1:-missing} (octez-client exit $RC)."
+  fi
+  [ $RC = 0 ] || fail "set consensus key for $MANAGER to $SPARE returned an error (exit $RC; 124 = timed out, the operation MAY still be included - check the delegate's pending consensus key before resuming):
 \`\`\`$(tail -c 1200 <<<"$OUT")\`\`\`
 $SUMMARY"
   sleep 12
-  CYC=$(curl -sf $RPC/chains/main/blocks/head/context/delegates/$DELEGATE/consensus_key |
+  CYC=$($CURL $RPC/chains/main/blocks/head/context/delegates/$DELEGATE/consensus_key |
         jq -r --arg p "$SPARE_PKH" '.pendings[]? | select(.pkh==$p) | .cycle')
   [ -n "$CYC" ] || fail "set consensus key for $SPARE ran, but it is not showing as pending on-chain.
 $(tail -c 800 <<<"$OUT")"

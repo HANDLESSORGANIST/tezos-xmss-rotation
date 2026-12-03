@@ -1,7 +1,8 @@
 #!/bin/bash
 # install.sh - install xmss_rotate.sh + a 10-minute systemd timer. Run as root.
 # Before running: create /etc/default/xmss-rotate (see xmss-rotate.example) and the keys file.
-# Needs: bash, jq, curl, flock (util-linux), GNU grep, sudo, systemd (systemctl + journalctl).
+# Needs: bash, jq, curl, flock (util-linux), GNU grep + coreutils (timeout, stat, date), sudo,
+# systemd (systemctl + journalctl); docker too in docker mode.
 set -e
 CONFIG=/etc/default/xmss-rotate
 [ -f "$CONFIG" ] || { echo "missing $CONFIG - copy xmss-rotate.example there and set DELEGATE first"; exit 1; }
@@ -9,8 +10,9 @@ CONFIG=/etc/default/xmss-rotate
 [ -n "${DELEGATE:-}" ] || { echo "DELEGATE is not set in $CONFIG"; exit 1; }
 PQ=${PQ:-/opt/pqnet}
 KEYS_FILE=${KEYS_FILE:-$PQ/baker_keys}
+[ "$(stat -c %a "$CONFIG")" = 600 ] || echo "note: chmod 600 $CONFIG (it can hold your webhook URL)"
 [ -f "$KEYS_FILE" ] || { echo "create $KEYS_FILE first (see README step 1), e.g.: BAKER_KEYS=\"mykey consensus-1\""; exit 1; }
-for t in jq curl flock systemctl journalctl sudo; do command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }; done
+for t in jq curl flock timeout stat awk systemctl journalctl sudo ${BAKER_CONTAINER:+docker}; do command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }; done
 
 # the script lives root-owned, outside the directory the baker user can write
 install -o root -g root -m 700 "$(dirname "$0")/xmss_rotate.sh" /usr/local/sbin/xmss_rotate.sh

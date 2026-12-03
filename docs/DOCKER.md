@@ -9,6 +9,10 @@ The script normally controls a systemd unit. If your baker runs as a container i
 - `octez-client` in a throwaway container of `DOCKER_IMAGE`, with the host dir `$PQ`
   mounted at `CONTAINER_PQ`, on `DOCKER_NET`, talking to `CLIENT_RPC`
 
+The image in `DOCKER_IMAGE` must already be pulled (the script does not pull it). Each client
+container gets the whole `$PQ` dir mounted read-write, the same access the baker container
+has. It is named `xmss-rotate-cl-*` and removed if it hits `CL_TIMEOUT`.
+
 The script itself still runs on the host as root from the systemd timer, and still reads the
 wallet JSON files directly from `$PQ/client`. `RPC` must be the node RPC as reachable from the
 host (publish it on 127.0.0.1).

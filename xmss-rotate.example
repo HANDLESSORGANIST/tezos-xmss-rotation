@@ -1,4 +1,5 @@
-# Copy to /etc/default/xmss-rotate and edit. Only DELEGATE is required.
+# Copy to /etc/default/xmss-rotate, chmod 600 it (it may hold a webhook URL), and edit.
+# Only DELEGATE is required.
 DELEGATE=tz5yourManagerAddressHere
 MANAGER=mykey                      # wallet alias of the tz5 manager key
 PQ=/opt/pqnet                      # binaries in $PQ/bin, wallet in $PQ/client
@@ -8,6 +9,12 @@ BAKER_UNIT=pqnet-baker             # systemd unit of the baker
 KEYS_FILE=/opt/pqnet/baker_keys    # BAKER_KEYS="mykey consensus-1" (read by the baker unit)
 # WEBHOOK_URL=https://discord.com/api/webhooks/...   # optional alerts
 # ROTATE_MIN=1440                  # minutes of signing left when the spare is registered (24h)
+# BURN=2.5                         # slots/level floor for the estimate (measured rate is used if higher)
+# START_WAIT=180                   # seconds the restarted baker gets to inject again (2 tz6 keys ~180 s)
+# SLOT_END=131071                  # --xmss-slot-end for keys the script generates
+# CL_TIMEOUT=300                   # seconds before an octez-client call is killed (fail + pause)
+# REMIND_HOURS=4                   # while paused, re-alert this often
+# HOSTLABEL="mybox quantumnet"     # footer on Discord alerts (default: hostname)
 # --- Docker mode (baker runs as a container, not a systemd unit; see docs/DOCKER.md) ---
 # BAKER_CONTAINER=pq-baker         # setting this turns docker mode on
 # DOCKER_IMAGE=tezos/tezos:octez-pq-871f30cb   # same image the baker runs; octez-client runs in it
